@@ -109,7 +109,7 @@ class MainViewController: UIViewController, WKScriptMessageHandler, WKNavigation
     }
 }
 
-class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
+class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestureRecognizerDelegate {
     private let streamURL: URL
     private let mediaTitle: String
     private let mediaPlayer = VLCMediaPlayer()
@@ -177,6 +177,8 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
 
     private func setupUI() {
         videoView.backgroundColor = .black
+        // منع طبقة الفيديو الداخلية من اعتراض لمسات الشاشة بعد اختفاء الشريط
+        videoView.isUserInteractionEnabled = false
         videoView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(videoView)
 
@@ -202,7 +204,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
             hudView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
 
-        // زر الإغلاق المدمج (بدون تمدد)
         let xCfg = UIImage.SymbolConfiguration(pointSize: 14, weight: .bold)
         closeBtn.setImage(UIImage(systemName: "xmark", withConfiguration: xCfg), for: .normal)
         closeBtn.tintColor = .white
@@ -215,7 +216,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         closeBtn.heightAnchor.constraint(equalToConstant: 38).isActive = true
         closeBtn.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
 
-        // عنوان الفيلم / القناة
         titleLabel.text = mediaTitle
         titleLabel.textColor = .white
         titleLabel.font = .boldSystemFont(ofSize: 15)
@@ -224,7 +224,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        // زر القفل
         let lockCfg = UIImage.SymbolConfiguration(pointSize: 14, weight: .bold)
         lockBtn.setImage(UIImage(systemName: "lock.open", withConfiguration: lockCfg), for: .normal)
         lockBtn.tintColor = .white
@@ -235,7 +234,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         lockBtn.heightAnchor.constraint(equalToConstant: 38).isActive = true
         lockBtn.addTarget(self, action: #selector(toggleLock), for: .touchUpInside)
 
-        // زر فتح القفل عند تفعيل القفل
         unlockOverlayBtn.setImage(UIImage(systemName: "lock.fill", withConfiguration: lockCfg), for: .normal)
         unlockOverlayBtn.setTitle("  فتح القفل", for: .normal)
         unlockOverlayBtn.titleLabel?.font = .boldSystemFont(ofSize: 13)
@@ -247,7 +245,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         unlockOverlayBtn.translatesAutoresizingMaskIntoConstraints = false
         unlockOverlayBtn.addTarget(self, action: #selector(toggleLock), for: .touchUpInside)
 
-        // مؤشر الحالة التفاعلي (تسريع 2x / سطوع / صوت)
         statusBadge.backgroundColor = UIColor.black.withAlphaComponent(0.78)
         statusBadge.textColor = .white
         statusBadge.font = .boldSystemFont(ofSize: 13)
@@ -259,7 +256,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         statusBadge.isHidden = true
         statusBadge.translatesAutoresizingMaskIntoConstraints = false
 
-        // أزرار المنتصف بأيقونات SF Symbols احترافية
         configureCenterSkipButton(backBtn, systemName: "gobackward.15", action: #selector(rewind15))
         configureCenterSkipButton(fwdBtn, systemName: "goforward.15", action: #selector(forward15))
 
@@ -289,7 +285,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         spinner.translatesAutoresizingMaskIntoConstraints = false
         spinner.startAnimating()
 
-        // شريط الوقت والتقديم
         curTimeLabel.text = "00:00"
         curTimeLabel.textColor = .white
         curTimeLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .bold)
@@ -310,7 +305,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         sliderStack.semanticContentAttribute = .forceLeftToRight
         sliderStack.translatesAutoresizingMaskIntoConstraints = false
 
-        // أزرار القوائم السفلية (السرعة، الجودة، الصوت والترجمة، الأبعاد)
         styleMenuPill(speedBtn, title: "1.0x", systemName: "speedometer")
         styleMenuPill(qualityBtn, title: "الجودة", systemName: "slider.horizontal.3")
         styleMenuPill(tracksBtn, title: "الصوت والترجمة", systemName: "captions.bubble")
@@ -398,20 +392,25 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         btn.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
         btn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
         btn.showsMenuAsPrimaryAction = true
+        btn.addTarget(self, action: #selector(prepareMenusBeforeOpen), for: .touchDown)
     }
 
     private func setupGestures() {
         let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap))
         singleTap.numberOfTapsRequired = 1
+        singleTap.delegate = self
 
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
+        doubleTap.delegate = self
         singleTap.require(toFail: doubleTap)
 
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
         longPress.minimumPressDuration = 0.35
+        longPress.delegate = self
 
         let panGesture = UIPanGestureRecognizer(target: self, action: #selector(handleVerticalPan(_:)))
+        panGesture.delegate = self
 
         view.addGestureRecognizer(singleTap)
         view.addGestureRecognizer(doubleTap)
@@ -419,8 +418,21 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         view.addGestureRecognizer(panGesture)
     }
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        var current: UIView? = touch.view
+        while let v = current {
+            if v is UIControl { return false }
+            current = v.superview
+        }
+        return true
+    }
+
+    @objc private func prepareMenusBeforeOpen() {
+        hideTimer?.invalidate()
+        refreshMenus()
+    }
+
     private func refreshMenus() {
-        // 1. قائمة السرعة
         let rates: [(String, Float)] = [
             ("0.5x (بطيء)", 0.5),
             ("0.75x", 0.75),
@@ -442,7 +454,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         }
         speedBtn.menu = UIMenu(title: "سرعة التشغيل", children: speedActions)
 
-        // 2. قائمة الجودة ووضع البث
         var qualityChildren: [UIMenuElement] = []
 
         let vIndexes = mediaPlayer.videoTrackIndexes as? [NSNumber] ?? []
@@ -457,6 +468,7 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
                     self?.mediaPlayer.currentVideoTrackIndex = idx
                     self?.showBadge("تم تغيير الجودة")
                     self?.refreshMenus()
+                    self?.scheduleHideHUD()
                 })
             }
             if !trackActions.isEmpty {
@@ -482,8 +494,31 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         qualityChildren.append(UIMenu(title: "استقرار البث والتخزين المؤقت", options: .displayInline, children: bufferActions))
         qualityBtn.menu = UIMenu(title: "الدقة: \(detectedResolutionText)", children: qualityChildren)
 
-        // 3. قائمة الصوت والترجمة
+        // قائمة الصوت والترجمة مع تمييز المسارات العربية
         var trackMenus: [UIMenuElement] = []
+
+        let sIndexes = mediaPlayer.videoSubTitlesIndexes as? [NSNumber] ?? []
+        let sNames = mediaPlayer.videoSubTitlesNames as? [String] ?? []
+        let realSubCount = sIndexes.filter { $0.int32Value != -1 }.count
+        if realSubCount > 0 {
+            var subActions: [UIAction] = []
+            for (i, idxNum) in sIndexes.enumerated() {
+                let idx = idxNum.int32Value
+                let rawName = i < sNames.count ? sNames[i] : "ترجمة \(i + 1)"
+                let low = rawName.lowercased()
+                let isArabic = low.contains("arab") || low.contains("عرب") || low == "ar" || low.contains("[ar]")
+                let name = idx == -1 ? "إيقاف الترجمة" : (isArabic ? "العربية (\(rawName))" : rawName)
+                subActions.append(UIAction(title: name, state: mediaPlayer.currentVideoSubTitleIndex == idx ? .on : .off) { [weak self] _ in
+                    self?.mediaPlayer.currentVideoSubTitleIndex = idx
+                    self?.showBadge("الترجمة: \(name)")
+                    self?.refreshMenus()
+                    self?.scheduleHideHUD()
+                })
+            }
+            trackMenus.append(UIMenu(title: "الترجمة (Subtitles)", options: .displayInline, children: subActions))
+        } else {
+            trackMenus.append(UIAction(title: "الترجمة مدمجة بالفيديو (لا توجد مسارات منفصلة)", attributes: .disabled, handler: { _ in }))
+        }
 
         let aIndexes = mediaPlayer.audioTrackIndexes as? [NSNumber] ?? []
         let aNames = mediaPlayer.audioTrackNames as? [String] ?? []
@@ -491,39 +526,25 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
             var audioActions: [UIAction] = []
             for (i, idxNum) in aIndexes.enumerated() {
                 let idx = idxNum.int32Value
-                let name = i < aNames.count ? aNames[i] : "مسار صوت \(i + 1)"
+                if idx == -1 { continue }
+                let rawName = i < aNames.count ? aNames[i] : "مسار صوت \(i + 1)"
+                let low = rawName.lowercased()
+                let isArabic = low.contains("arab") || low.contains("عرب") || low == "ar" || low.contains("[ar]")
+                let name = isArabic ? "العربية (\(rawName))" : rawName
                 audioActions.append(UIAction(title: name, state: mediaPlayer.currentAudioTrackIndex == idx ? .on : .off) { [weak self] _ in
                     self?.mediaPlayer.currentAudioTrackIndex = idx
                     self?.showBadge("الصوت: \(name)")
                     self?.refreshMenus()
+                    self?.scheduleHideHUD()
                 })
             }
-            trackMenus.append(UIMenu(title: "مسار الصوت (اللغة)", options: .displayInline, children: audioActions))
-        }
-
-        let sIndexes = mediaPlayer.videoSubTitlesIndexes as? [NSNumber] ?? []
-        let sNames = mediaPlayer.videoSubTitlesNames as? [String] ?? []
-        if !sIndexes.isEmpty {
-            var subActions: [UIAction] = []
-            for (i, idxNum) in sIndexes.enumerated() {
-                let idx = idxNum.int32Value
-                let rawName = i < sNames.count ? sNames[i] : "ترجمة \(i + 1)"
-                let name = idx == -1 ? "إيقاف الترجمة" : rawName
-                subActions.append(UIAction(title: name, state: mediaPlayer.currentVideoSubTitleIndex == idx ? .on : .off) { [weak self] _ in
-                    self?.mediaPlayer.currentVideoSubTitleIndex = idx
-                    self?.showBadge("الترجمة: \(name)")
-                    self?.refreshMenus()
-                })
+            if !audioActions.isEmpty {
+                trackMenus.append(UIMenu(title: "مسار الصوت (اللغة)", options: .displayInline, children: audioActions))
             }
-            trackMenus.append(UIMenu(title: "الترجمة (Subtitles)", options: .displayInline, children: subActions))
         }
 
-        if trackMenus.isEmpty {
-            trackMenus.append(UIAction(title: "لا توجد مسارات إضافية لهذا البث", attributes: .disabled, handler: { _ in }))
-        }
         tracksBtn.menu = UIMenu(title: "الصوت والترجمة", children: trackMenus)
 
-        // 4. قائمة أبعاد الشاشة
         let screenSize = UIScreen.main.bounds.size
         let fillRatio = "\(Int(max(screenSize.width, screenSize.height))):\(Int(min(screenSize.width, screenSize.height)))"
         let aspects: [(String, String?)] = [
@@ -556,6 +577,8 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         mediaPlayer.delegate = self
         let media = VLCMedia(url: streamURL)
         media.addOption(":network-caching=\(cachingMs)")
+        media.addOption(":sub-language=ar,ara,arabic")
+        media.addOption(":sub-text-encoding=UTF-8")
         mediaPlayer.media = media
         mediaPlayer.play()
         mediaPlayer.rate = currentRate
@@ -576,6 +599,8 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         if !hudView.isHidden {
             refreshMenus()
             scheduleHideHUD()
+        } else {
+            hideTimer?.invalidate()
         }
     }
 
@@ -640,7 +665,7 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
 
     private func scheduleHideHUD() {
         hideTimer?.invalidate()
-        hideTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: false) { [weak self] _ in
+        hideTimer = Timer.scheduledTimer(withTimeInterval: 4.5, repeats: false) { [weak self] _ in
             self?.hudView.isHidden = true
         }
     }
