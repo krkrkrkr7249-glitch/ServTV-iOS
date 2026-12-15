@@ -7,10 +7,98 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Generate ServTV App Icon
+        run: |
+          mkdir -p Assets.xcassets/AppIcon.appiconset
+          cat << 'EOF' > Assets.xcassets/Contents.json
+          { "info": { "author": "xcode", "version": 1 } }
+          EOF
+          cat << 'EOF' > Assets.xcassets/AppIcon.appiconset/Contents.json
+          {
+            "images": [
+              {
+                "filename": "icon-1024.png",
+                "idiom": "universal",
+                "platform": "ios",
+                "size": "1024x1024"
+              }
+            ],
+            "info": { "author": "xcode", "version": 1 }
+          }
+          EOF
+          cat << 'EOF' > make_icon.swift
+          import Cocoa
+
+          let rep = NSBitmapImageRep(
+              bitmapDataPlanes: nil,
+              pixelsWide: 1024,
+              pixelsHigh: 1024,
+              bitsPerSample: 8,
+              samplesPerPixel: 4,
+              hasAlpha: true,
+              isPlanar: false,
+              colorSpaceName: .deviceRGB,
+              bytesPerRow: 0,
+              bitsPerPixel: 0
+          )!
+
+          NSGraphicsContext.saveGraphicsState()
+          NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+          let ctx = NSGraphicsContext.current!.cgContext
+
+          let bgColors = [
+              NSColor(red: 4/255, green: 14/255, blue: 10/255, alpha: 1).cgColor,
+              NSColor(red: 2/255, green: 6/255, blue: 5/255, alpha: 1).cgColor
+          ] as CFArray
+          let bgGrad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: bgColors, locations: [0, 1])!
+          ctx.drawLinearGradient(bgGrad, start: CGPoint(x: 0, y: 1024), end: CGPoint(x: 1024, y: 0), options: [])
+
+          let glowColors = [
+              NSColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 0.35).cgColor,
+              NSColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 0.0).cgColor
+          ] as CFArray
+          let glowGrad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: glowColors, locations: [0, 1])!
+          ctx.drawRadialGradient(glowGrad, startCenter: CGPoint(x: 512, y: 580), startRadius: 20, endCenter: CGPoint(x: 512, y: 580), endRadius: 460, options: [])
+
+          let cardRect = CGRect(x: 272, y: 390, width: 480, height: 340)
+          let cardPath = CGPath(roundedRect: cardRect, cornerWidth: 84, cornerHeight: 84, transform: nil)
+          ctx.setFillColor(NSColor(red: 6/255, green: 78/255, blue: 59/255, alpha: 0.85).cgColor)
+          ctx.addPath(cardPath)
+          ctx.fillPath()
+
+          ctx.setStrokeColor(NSColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 0.9).cgColor)
+          ctx.setLineWidth(12)
+          ctx.addPath(cardPath)
+          ctx.strokePath()
+
+          ctx.setFillColor(NSColor.white.cgColor)
+          ctx.move(to: CGPoint(x: 458, y: 635))
+          ctx.addLine(to: CGPoint(x: 458, y: 485))
+          ctx.addLine(to: CGPoint(x: 592, y: 560))
+          ctx.closePath()
+          ctx.fillPath()
+
+          let para = NSMutableParagraphStyle()
+          para.alignment = .center
+          let attrs: [NSAttributedString.Key: Any] = [
+              .font: NSFont.systemFont(ofSize: 132, weight: .heavy),
+              .foregroundColor: NSColor.white,
+              .paragraphStyle: para
+          ]
+          let str = NSAttributedString(string: "ServTV", attributes: attrs)
+          str.draw(in: CGRect(x: 80, y: 170, width: 864, height: 170))
+
+          NSGraphicsContext.restoreGraphicsState()
+
+          let pngData = rep.representation(using: .png, properties: [:])!
+          try! pngData.write(to: URL(fileURLWithPath: "Assets.xcassets/AppIcon.appiconset/icon-1024.png"))
+          EOF
+          swift make_icon.swift
 
       - name: Install XcodeGen
         run: brew install xcodegen
