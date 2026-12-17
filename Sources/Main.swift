@@ -123,7 +123,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
     private let titleLabel = UILabel()
     private let lockBtn = UIButton(type: .system)
     private let unlockOverlayBtn = UIButton(type: .system)
-    private let showHudCornerBtn = UIButton(type: .system)
 
     private let spinner = UIActivityIndicatorView(style: .large)
     private let playPauseBtn = UIButton(type: .system)
@@ -144,12 +143,13 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
     private var isSeeking = false
     private var isLocked = false
     private var currentRate: Float = 1.0
-    private var currentAspectLabel = "ملاءمة"
+    private var currentAspectMode = "ملء الشاشة"
     private var currentCachingMs = 1500
     private var detectedResolutionText = "تلقائي"
     private var hideTimer: Timer?
     private var badgeTimer: Timer?
     private var initialPanValue: Float = 0
+    private var lastBoundsSize: CGSize = .zero
 
     init(streamURL: URL, title: String) {
         self.streamURL = streamURL
@@ -160,10 +160,12 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
     required init?(coder: NSCoder) { fatalError() }
 
     override var prefersStatusBarHidden: Bool { return true }
+    override var prefersHomeIndicatorAutoHidden: Bool { return true }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        view.clipsToBounds = true
         setupUI()
         setupDynamicMenus()
         setupGestures()
@@ -174,6 +176,10 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
         super.viewDidLayoutSubviews()
         topGradient.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: 110)
         bottomGradient.frame = CGRect(x: 0, y: view.bounds.height - 140, width: view.bounds.width, height: 140)
+        if view.bounds.size != lastBoundsSize {
+            lastBoundsSize = view.bounds.size
+            applyCurrentAspectMode()
+        }
     }
 
     private func setupUI() {
@@ -245,21 +251,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
         unlockOverlayBtn.translatesAutoresizingMaskIntoConstraints = false
         unlockOverlayBtn.addTarget(self, action: #selector(toggleLock), for: .touchUpInside)
 
-        // زر عائم لإظهار القوائم بلمسة واحدة عند اختفاء الشريط
-        let menuIconCfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .bold)
-        showHudCornerBtn.setImage(UIImage(systemName: "slider.horizontal.3", withConfiguration: menuIconCfg), for: .normal)
-        showHudCornerBtn.setTitle(" القوائم", for: .normal)
-        showHudCornerBtn.titleLabel?.font = .boldSystemFont(ofSize: 12)
-        showHudCornerBtn.tintColor = .white
-        showHudCornerBtn.backgroundColor = UIColor.black.withAlphaComponent(0.55)
-        showHudCornerBtn.layer.cornerRadius = 16
-        showHudCornerBtn.layer.borderWidth = 1
-        showHudCornerBtn.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
-        showHudCornerBtn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
-        showHudCornerBtn.isHidden = true
-        showHudCornerBtn.translatesAutoresizingMaskIntoConstraints = false
-        showHudCornerBtn.addTarget(self, action: #selector(showHUDNow), for: .touchUpInside)
-
         statusBadge.backgroundColor = UIColor.black.withAlphaComponent(0.78)
         statusBadge.textColor = .white
         statusBadge.font = .boldSystemFont(ofSize: 13)
@@ -319,7 +310,7 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
         styleMenuPill(speedBtn, title: "1.0x", systemName: "speedometer")
         styleMenuPill(qualityBtn, title: "الجودة", systemName: "slider.horizontal.3")
         styleMenuPill(tracksBtn, title: "الصوت والترجمة", systemName: "captions.bubble")
-        styleMenuPill(aspectBtn, title: "ملاءمة", systemName: "aspectratio")
+        styleMenuPill(aspectBtn, title: "ملء الشاشة", systemName: "aspectratio")
 
         let menuStack = UIStackView(arrangedSubviews: [speedBtn, qualityBtn, tracksBtn, aspectBtn])
         menuStack.axis = .horizontal
@@ -337,7 +328,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
 
         view.addSubview(spinner)
         view.addSubview(unlockOverlayBtn)
-        view.addSubview(showHudCornerBtn)
         view.addSubview(statusBadge)
 
         let safe = view.safeAreaLayoutGuide
@@ -354,10 +344,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
 
             unlockOverlayBtn.topAnchor.constraint(equalTo: safe.topAnchor, constant: 12),
             unlockOverlayBtn.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -16),
-
-            showHudCornerBtn.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -12),
-            showHudCornerBtn.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 16),
-            showHudCornerBtn.heightAnchor.constraint(equalToConstant: 32),
 
             statusBadge.topAnchor.constraint(equalTo: safe.topAnchor, constant: 56),
             statusBadge.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -410,7 +396,7 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
         btn.showsMenuAsPrimaryAction = true
     }
 
-    // استجابة فورية للمس في أي مكان بالشاشة لإظهار أو إخفاء القوائم
+    // إظهار أو إخفاء القوائم بلمسة واحدة في أي مكان دون أي زر عائم مزعج
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
         guard let touch = touches.first else { return }
@@ -428,16 +414,11 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
 
     private func setHUDHidden(_ hidden: Bool) {
         hudView.isHidden = hidden
-        showHudCornerBtn.isHidden = !hidden || isLocked
         if !hidden {
             scheduleHideHUD()
         } else {
             hideTimer?.invalidate()
         }
-    }
-
-    @objc private func showHUDNow() {
-        setHUDHidden(false)
     }
 
     private func setupGestures() {
@@ -453,9 +434,14 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
         let panGesture = UIPanGestureRecognizer(target: self, action: #selector(handleVerticalPan(_:)))
         panGesture.delegate = self
 
+        let pinchGesture = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+        pinchGesture.cancelsTouchesInView = true
+        pinchGesture.delegate = self
+
         view.addGestureRecognizer(doubleTap)
         view.addGestureRecognizer(longPress)
         view.addGestureRecognizer(panGesture)
+        view.addGestureRecognizer(pinchGesture)
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -475,7 +461,68 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
         return true
     }
 
-    // قوائم ديناميكية تفتح فوراً وتحدّث محتواها تلقائياً دون تعارض مع اللمس
+    @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+        guard !isLocked, gesture.state == .ended else { return }
+        if gesture.scale > 1.12 {
+            if currentAspectMode == "ملاءمة الشاشة" {
+                currentAspectMode = "ملء الشاشة"
+            } else {
+                currentAspectMode = "تكبير سينمائي"
+            }
+            applyCurrentAspectMode()
+            showBadge("الأبعاد: \(currentAspectMode)")
+        } else if gesture.scale < 0.88 {
+            if currentAspectMode == "تكبير سينمائي" {
+                currentAspectMode = "ملء الشاشة"
+            } else {
+                currentAspectMode = "ملاءمة الشاشة"
+            }
+            applyCurrentAspectMode()
+            showBadge("الأبعاد: \(currentAspectMode)")
+        }
+    }
+
+    private func applyCurrentAspectMode() {
+        let w = Int(max(view.bounds.width, view.bounds.height))
+        let h = Int(min(view.bounds.width, view.bounds.height))
+        let screenRatio = (w > 0 && h > 0) ? "\(w):\(h)" : "195:90"
+
+        mediaPlayer.videoAspectRatio = nil
+
+        switch currentAspectMode {
+        case "ملء الشاشة":
+            mediaPlayer.videoCropGeometry = strdup(screenRatio)
+            UIView.animate(withDuration: 0.2) {
+                self.videoView.transform = .identity
+            }
+            aspectBtn.setTitle(" ملء الشاشة", for: .normal)
+        case "تكبير سينمائي":
+            mediaPlayer.videoCropGeometry = strdup(screenRatio)
+            UIView.animate(withDuration: 0.2) {
+                self.videoView.transform = CGAffineTransform(scaleX: 1.26, y: 1.26)
+            }
+            aspectBtn.setTitle(" تكبير Zoom", for: .normal)
+        case "16:9 عريض":
+            mediaPlayer.videoCropGeometry = strdup("16:9")
+            UIView.animate(withDuration: 0.2) {
+                self.videoView.transform = .identity
+            }
+            aspectBtn.setTitle(" 16:9", for: .normal)
+        case "21:9 سينمائي":
+            mediaPlayer.videoCropGeometry = strdup("21:9")
+            UIView.animate(withDuration: 0.2) {
+                self.videoView.transform = .identity
+            }
+            aspectBtn.setTitle(" 21:9", for: .normal)
+        default:
+            mediaPlayer.videoCropGeometry = nil
+            UIView.animate(withDuration: 0.2) {
+                self.videoView.transform = .identity
+            }
+            aspectBtn.setTitle(" ملاءمة", for: .normal)
+        }
+    }
+
     private func setupDynamicMenus() {
         speedBtn.menu = UIMenu(title: "سرعة التشغيل", children: [
             UIDeferredMenuElement { [weak self] completion in
@@ -594,29 +641,22 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
             }
         ])
 
-        aspectBtn.menu = UIMenu(title: "أبعاد العرض", children: [
+        aspectBtn.menu = UIMenu(title: "أبعاد العرض (أو كبّر بإصبعين)", children: [
             UIDeferredMenuElement { [weak self] completion in
                 guard let self = self else { completion([]); return }
                 self.hideTimer?.invalidate()
-                let screenSize = UIScreen.main.bounds.size
-                let fillRatio = "\(Int(max(screenSize.width, screenSize.height))):\(Int(min(screenSize.width, screenSize.height)))"
-                let aspects: [(String, String?)] = [
-                    ("ملاءمة الشاشة", nil),
-                    ("ملء الشاشة (Fill)", fillRatio),
-                    ("16:9 عريض", "16:9"),
-                    ("21:9 سينمائي", "21:9"),
-                    ("4:3 كلاسيكي", "4:3")
+                let modes = [
+                    "ملء الشاشة",
+                    "تكبير سينمائي",
+                    "ملاءمة الشاشة",
+                    "16:9 عريض",
+                    "21:9 سينمائي"
                 ]
-                completion(aspects.map { (label, ratio) in
-                    UIAction(title: label, state: self.currentAspectLabel == label ? .on : .off) { _ in
-                        self.currentAspectLabel = label
-                        if let r = ratio {
-                            self.mediaPlayer.videoAspectRatio = strdup(r)
-                        } else {
-                            self.mediaPlayer.videoAspectRatio = nil
-                        }
-                        self.aspectBtn.setTitle(" \(label == "ملاءمة الشاشة" ? "ملاءمة" : label)", for: .normal)
-                        self.showBadge("الأبعاد: \(label)")
+                completion(modes.map { mode in
+                    UIAction(title: mode, state: self.currentAspectMode == mode ? .on : .off) { _ in
+                        self.currentAspectMode = mode
+                        self.applyCurrentAspectMode()
+                        self.showBadge("الأبعاد: \(mode)")
                         self.scheduleHideHUD()
                     }
                 })
@@ -712,7 +752,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
         isLocked.toggle()
         hudView.isHidden = isLocked
         unlockOverlayBtn.isHidden = !isLocked
-        showHudCornerBtn.isHidden = true
         if !isLocked {
             scheduleHideHUD()
         }
@@ -769,6 +808,7 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
                 self.spinner.stopAnimating()
                 self.playPauseBtn.setImage(UIImage(systemName: "pause.fill", withConfiguration: cfg), for: .normal)
                 self.updateDetectedResolution()
+                self.applyCurrentAspectMode()
             case .paused:
                 self.spinner.stopAnimating()
                 self.playPauseBtn.setImage(UIImage(systemName: "play.fill", withConfiguration: cfg), for: .normal)
@@ -809,6 +849,7 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestu
             }
             if self.detectedResolutionText == "تلقائي" && self.mediaPlayer.videoSize.height > 0 {
                 self.updateDetectedResolution()
+                self.applyCurrentAspectMode()
             }
             if !self.isSeeking {
                 self.seekSlider.value = self.mediaPlayer.position
