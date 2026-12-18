@@ -53,8 +53,9 @@ class MainWebViewController: UIViewController, WKScriptMessageHandler, WKNavigat
         let bridgeJS = """
         (function() {
           function attachNativeBridge() {
+            if (window.startFullscreenPlayer && window.startFullscreenPlayer._servNativeBridge) return;
             const origStart = window.startFullscreenPlayer;
-            window.startFullscreenPlayer = function(rawItem) {
+            const nativeStart = function(rawItem) {
               try {
                 const item = (typeof hydrateItem === 'function') ? hydrateItem(rawItem) : rawItem;
                 if (typeof addToHistory === 'function') addToHistory(item);
@@ -73,6 +74,8 @@ class MainWebViewController: UIViewController, WKScriptMessageHandler, WKNavigat
                 if (typeof origStart === 'function') origStart(rawItem);
               }
             };
+            nativeStart._servNativeBridge = true;
+            window.startFullscreenPlayer = nativeStart;
           }
           if (document.readyState === 'loading') {
             document.addEventListener('DOMContentLoaded', attachNativeBridge);
@@ -80,6 +83,7 @@ class MainWebViewController: UIViewController, WKScriptMessageHandler, WKNavigat
             attachNativeBridge();
           }
           setTimeout(attachNativeBridge, 1200);
+          setTimeout(attachNativeBridge, 2500);
         })();
         """
 
@@ -130,8 +134,8 @@ class MainWebViewController: UIViewController, WKScriptMessageHandler, WKNavigat
     }
 }
 
-// ================= 3. مشغّل MobileVLCKit المطوّر (القسم الرابع) =================
-class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
+// ================= 3. مشغّل MobileVLCKit المطوّر (مع إصلاح اللمس والتحميل) =================
+class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestureRecognizerDelegate {
     private let itemTitle: String
     private let primaryURL: String
     private let altURL: String
@@ -141,6 +145,7 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
 
     private let mediaPlayer = VLCMediaPlayer()
     private let videoView = UIView()
+    private let touchOverlayView = UIView()
     private let hudView = UIView()
     private let topBar = UIView()
     private let bottomBar = UIView()
@@ -162,9 +167,14 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
 
     private var hudVisible = true
     private var hudTimer: Timer?
+    private var playbackMonitorTimer: Timer?
     private var isSeeking = false
     private var isAspectFill = true
     private var hasRestoredPosition = false
+    private var hasStartedPlaying = false
+    private var lastPlaybackTimeMs: Int32 = -1
+    private var lastTimeAdvanceDate = Date()
+    private var lastLayoutSize: CGSize = .zero
     private var reconnectAttempts = 0
     private var usedAltURL = false
     private let speeds: [Float] = [1.0, 1.25, 1.5, 2.0]
@@ -183,34 +193,76 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    deinit {
+        cleanupPlayer()
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
         setupLayout()
         setupGestures()
         setupPlayer()
+        startPlaybackMonitor()
         startPlayback(urlString: primaryURL)
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        videoView.frame = view.bounds
+        touchOverlayView.frame = view.bounds
+        hudView.frame = view.bounds
+
+        if view.bounds.size != lastLayoutSize {
+            lastLayoutSize = view.bounds.size
+            if isAspectFill {
+                applyAspectMode()
+            }
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        if isBeingDismissed || isMovingFromParent {
+            cleanupPlayer()
+        }
+    }
+
+    private func cleanupPlayer() {
         savePlaybackProgress()
         hudTimer?.invalidate()
+        hudTimer = nil
+        playbackMonitorTimer?.invalidate()
+        playbackMonitorTimer = nil
+        mediaPlayer.delegate = nil
         mediaPlayer.stop()
     }
 
-    // MARK: - إعداد الواجهة النظيفة (بدون زر القوائم)
+    // MARK: - إعداد الواجهة وترتيب الطبقات لمنع حجب اللمس
     private func setupLayout() {
+        // 1) طبقة عرض الفيديو — اللمس معطّل عليها حتى لا يبتلعه MobileVLCKit
         videoView.frame = view.bounds
         videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         videoView.backgroundColor = .black
+        videoView.isUserInteractionEnabled = false
         view.addSubview(videoView)
 
+        // 2) طبقة لمس شفافة فوق الفيديو مباشرة وتحت الأزرار لاستقبال اللمس دائماً
+        touchOverlayView.frame = view.bounds
+        touchOverlayView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        touchOverlayView.backgroundColor = .clear
+        touchOverlayView.isUserInteractionEnabled = true
+        view.addSubview(touchOverlayView)
+
+        // 3) دائرة التحميل — لا تحجب اللمس وتختفي تلقائياً عند التوقف
         spinner.color = UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
+        spinner.hidesWhenStopped = true
+        spinner.isUserInteractionEnabled = false
         spinner.translatesAutoresizingMaskIntoConstraints = false
         spinner.startAnimating()
         view.addSubview(spinner)
 
+        // 4) طبقة أزرار التحكم HUD
         hudView.frame = view.bounds
         hudView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         hudView.backgroundColor = UIColor.black.withAlphaComponent(0.32)
@@ -238,6 +290,8 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         let titleStack = UIStackView(arrangedSubviews: [titleLabel, statusLabel])
         titleStack.axis = .vertical
         titleStack.spacing = 2
+        titleStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let airPlayView = AVRoutePickerView()
         airPlayView.tintColor = .white
@@ -262,6 +316,8 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         leftControls.axis = .horizontal
         leftControls.spacing = 8
         leftControls.alignment = .center
+        leftControls.setContentHuggingPriority(.required, for: .horizontal)
+        leftControls.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let topStack = UIStackView(arrangedSubviews: [leftControls, titleStack, closeBtn])
         topStack.axis = .horizontal
@@ -349,7 +405,7 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
             seekStack.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor)
         ])
 
-        resetHudAutoHide()
+        setHudVisible(true, animated: false)
     }
 
     private func stylePillButton(_ btn: UIButton, title: String) {
@@ -361,20 +417,50 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         btn.layer.borderWidth = 1
         btn.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
         btn.contentEdgeInsets = UIEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+        btn.setContentHuggingPriority(.required, for: .horizontal)
+        btn.setContentCompressionResistancePriority(.required, for: .horizontal)
     }
 
-    // MARK: - إيماءات اللمس (النقر المزدوج + التكبير بإصبعين)
+    // MARK: - إيماءات اللمس مع حماية الأزرار
     private func setupGestures() {
         let singleTap = UITapGestureRecognizer(target: self, action: #selector(toggleHud))
+        singleTap.cancelsTouchesInView = false
+        singleTap.delegate = self
+
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
-        singleTap.require(toFail: doubleTap)
+        doubleTap.cancelsTouchesInView = false
+        doubleTap.delegate = self
+
+        if !isLive {
+            singleTap.require(toFail: doubleTap)
+            view.addGestureRecognizer(doubleTap)
+        }
 
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+        pinch.cancelsTouchesInView = false
+        pinch.delegate = self
 
         view.addGestureRecognizer(singleTap)
-        view.addGestureRecognizer(doubleTap)
         view.addGestureRecognizer(pinch)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // إذا كان شريط التحكم مخفياً، أي لمسة في أي مكان يجب أن تُظهره
+        guard hudVisible else { return true }
+
+        // إذا كان شريط التحكم ظاهراً، تجاهل اللمس فوق الأزرار وشريط التقدم و AirPlay لتستجيب فوراً
+        var current: UIView? = touch.view
+        while let v = current {
+            if v is UIControl || v is AVRoutePickerView {
+                return false
+            }
+            if v === hudView || v === view {
+                break
+            }
+            current = v.superview
+        }
+        return true
     }
 
     @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
@@ -394,15 +480,67 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         }
     }
 
-    // MARK: - تشغيل VLC والاستئناف الذكي
+    // MARK: - تشغيل VLC ومراقب منع تعليق دائرة التحميل
     private func setupPlayer() {
         mediaPlayer.drawable = videoView
         mediaPlayer.delegate = self
     }
 
+    private func startPlaybackMonitor() {
+        playbackMonitorTimer?.invalidate()
+        playbackMonitorTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            let state = self.mediaPlayer.state
+            let curMs = self.mediaPlayer.time.intValue
+
+            if state == .paused || state == .stopped || state == .ended || state == .error {
+                self.hideSpinner()
+                return
+            }
+
+            if self.mediaPlayer.isPlaying {
+                if curMs > 0 && curMs != self.lastPlaybackTimeMs {
+                    self.lastPlaybackTimeMs = curMs
+                    self.lastTimeAdvanceDate = Date()
+                    self.hasStartedPlaying = true
+                    self.hideSpinner()
+                    self.statusLabel.text = self.isLive ? "● بث مباشر" : "جاري التشغيل"
+                    self.updatePlayIcon(playing: true)
+                    self.restoreSavedPositionIfNeeded()
+                } else if self.hasStartedPlaying {
+                    let stalledFor = Date().timeIntervalSince(self.lastTimeAdvanceDate)
+                    if stalledFor > 2.2 && state == .buffering {
+                        self.showSpinner()
+                    } else if stalledFor <= 2.2 {
+                        self.hideSpinner()
+                    }
+                }
+            }
+        }
+    }
+
+    private func showSpinner() {
+        DispatchQueue.main.async {
+            if !self.spinner.isAnimating {
+                self.spinner.startAnimating()
+            }
+        }
+    }
+
+    private func hideSpinner() {
+        DispatchQueue.main.async {
+            if self.spinner.isAnimating {
+                self.spinner.stopAnimating()
+            }
+        }
+    }
+
     private func startPlayback(urlString: String) {
         guard let url = URL(string: urlString) else { return }
-        spinner.startAnimating()
+        hasStartedPlaying = false
+        lastPlaybackTimeMs = -1
+        lastTimeAdvanceDate = Date()
+        showSpinner()
         let media = VLCMedia(url: url)
         media.addOptions([
             "network-caching": isLive ? 1500 : 2500,
@@ -415,8 +553,8 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
 
     private func applyAspectMode() {
         if isAspectFill {
-            let w = Int(max(view.bounds.width, view.bounds.height))
-            let h = Int(min(view.bounds.width, view.bounds.height))
+            let w = Int(max(1, view.bounds.width))
+            let h = Int(max(1, view.bounds.height))
             let ratio = "\(w):\(h)"
             ratio.withCString { mediaPlayer.videoAspectRatio = UnsafeMutablePointer(mutating: $0) }
             aspectBtn.setTitle("ملء ✓", for: .normal)
@@ -455,47 +593,73 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
 
     // MARK: - أحداث VLCMediaPlayerDelegate
     func mediaPlayerStateChanged(_ aNotification: Notification) {
-        switch mediaPlayer.state {
-        case .playing:
-            spinner.stopAnimating()
-            reconnectAttempts = 0
-            statusLabel.text = isLive ? "● بث مباشر" : "جاري التشغيل"
-            updatePlayIcon(playing: true)
-            restoreSavedPositionIfNeeded()
-        case .buffering:
-            spinner.startAnimating()
-        case .paused:
-            spinner.stopAnimating()
-            updatePlayIcon(playing: false)
-            savePlaybackProgress()
-        case .error, .ended:
-            spinner.stopAnimating()
-            if isLive && reconnectAttempts < 3 {
-                reconnectAttempts += 1
-                statusLabel.text = "إعادة الاتصال (\(reconnectAttempts)/3)..."
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                    guard let self = self else { return }
-                    let target = (!self.usedAltURL && !self.altURL.isEmpty && self.reconnectAttempts == 2) ? self.altURL : self.primaryURL
-                    if target == self.altURL { self.usedAltURL = true }
-                    self.startPlayback(urlString: target)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            switch self.mediaPlayer.state {
+            case .playing:
+                self.hasStartedPlaying = true
+                self.lastTimeAdvanceDate = Date()
+                self.hideSpinner()
+                self.reconnectAttempts = 0
+                self.statusLabel.text = self.isLive ? "● بث مباشر" : "جاري التشغيل"
+                self.updatePlayIcon(playing: true)
+                self.restoreSavedPositionIfNeeded()
+            case .buffering:
+                // لا تظهر دائرة التحميل إذا كان الفيديو يتحرك فعلياً
+                let stalledFor = Date().timeIntervalSince(self.lastTimeAdvanceDate)
+                if !self.hasStartedPlaying || stalledFor > 1.8 {
+                    self.showSpinner()
                 }
-            } else if !isLive && mediaPlayer.state == .ended {
-                onProgressSync?(itemTitle, 100)
-                UserDefaults.standard.removeObject(forKey: progressKey)
+            case .paused:
+                self.hideSpinner()
+                self.updatePlayIcon(playing: false)
+                self.setHudVisible(true, animated: true)
+                self.hudTimer?.invalidate()
+                self.savePlaybackProgress()
+            case .error, .ended:
+                self.hideSpinner()
+                if self.isLive && self.reconnectAttempts < 3 {
+                    self.reconnectAttempts += 1
+                    self.statusLabel.text = "إعادة الاتصال (\(self.reconnectAttempts)/3)..."
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                        guard let self = self else { return }
+                        let target = (!self.usedAltURL && !self.altURL.isEmpty && self.reconnectAttempts == 2) ? self.altURL : self.primaryURL
+                        if target == self.altURL { self.usedAltURL = true }
+                        self.startPlayback(urlString: target)
+                    }
+                } else if !self.isLive && self.mediaPlayer.state == .ended {
+                    self.onProgressSync?(self.itemTitle, 100)
+                    UserDefaults.standard.removeObject(forKey: self.progressKey)
+                    self.setHudVisible(true, animated: true)
+                }
+            default:
+                break
             }
-        default:
-            break
         }
     }
 
     func mediaPlayerTimeChanged(_ aNotification: Notification) {
-        guard !isLive, !isSeeking else { return }
-        let cur = Int(mediaPlayer.time.intValue)
-        let total = Int(mediaPlayer.media?.length.intValue ?? 0)
-        currentTimeLabel.text = formatTime(ms: cur)
-        if total > 0 {
-            totalTimeLabel.text = formatTime(ms: total)
-            seekSlider.value = Float(cur) / Float(total)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let curMs = self.mediaPlayer.time.intValue
+            if curMs > 0 && curMs != self.lastPlaybackTimeMs {
+                self.lastPlaybackTimeMs = curMs
+                self.lastTimeAdvanceDate = Date()
+                self.hasStartedPlaying = true
+                self.hideSpinner()
+                self.statusLabel.text = self.isLive ? "● بث مباشر" : "جاري التشغيل"
+                self.updatePlayIcon(playing: true)
+                self.restoreSavedPositionIfNeeded()
+            }
+
+            guard !self.isLive, !self.isSeeking else { return }
+            let cur = Int(curMs)
+            let total = Int(self.mediaPlayer.media?.length.intValue ?? 0)
+            self.currentTimeLabel.text = self.formatTime(ms: cur)
+            if total > 0 {
+                self.totalTimeLabel.text = self.formatTime(ms: total)
+                self.seekSlider.value = Float(cur) / Float(total)
+            }
         }
     }
 
@@ -508,20 +672,32 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
     }
 
     // MARK: - أزرار التحكم
-    @objc private func toggleHud() {
-        hudVisible.toggle()
-        UIView.animate(withDuration: 0.22) {
-            self.hudView.alpha = self.hudVisible ? 1 : 0
+    private func setHudVisible(_ visible: Bool, animated: Bool = true) {
+        hudVisible = visible
+        hudView.isUserInteractionEnabled = visible
+        if animated {
+            UIView.animate(withDuration: 0.22) {
+                self.hudView.alpha = visible ? 1 : 0
+            }
+        } else {
+            hudView.alpha = visible ? 1 : 0
         }
-        if hudVisible { resetHudAutoHide() }
+        if visible {
+            resetHudAutoHide()
+        } else {
+            hudTimer?.invalidate()
+        }
+    }
+
+    @objc private func toggleHud() {
+        setHudVisible(!hudVisible, animated: true)
     }
 
     private func resetHudAutoHide() {
         hudTimer?.invalidate()
         hudTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: false) { [weak self] _ in
             guard let self = self, self.mediaPlayer.isPlaying else { return }
-            self.hudVisible = false
-            UIView.animate(withDuration: 0.25) { self.hudView.alpha = 0 }
+            self.setHudVisible(false, animated: true)
         }
     }
 
@@ -532,7 +708,11 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
     }
 
     @objc private func togglePlayPause() {
-        if mediaPlayer.isPlaying { mediaPlayer.pause() } else { mediaPlayer.play() }
+        if mediaPlayer.isPlaying {
+            mediaPlayer.pause()
+        } else {
+            mediaPlayer.play()
+        }
         resetHudAutoHide()
     }
 
@@ -546,7 +726,10 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         resetHudAutoHide()
     }
 
-    @objc private func sliderTouchDown() { isSeeking = true }
+    @objc private func sliderTouchDown() {
+        isSeeking = true
+        hudTimer?.invalidate()
+    }
 
     @objc private func sliderTouchUp() {
         isSeeking = false
@@ -569,7 +752,8 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
     }
 
     @objc private func openTracksPicker() {
-        let sheet = UIAlertController(title: "الترجمة والصوت", message: nil, preferredStyle: .actionSheet)
+        hudTimer?.invalidate()
+        let sheet = UIAlertController(title: "الترجمة والصوت والمصدر", message: nil, preferredStyle: .actionSheet)
 
         if let subNames = mediaPlayer.videoSubTitlesNames as? [String],
            let subIndexes = mediaPlayer.videoSubTitlesIndexes as? [NSNumber] {
@@ -578,6 +762,7 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
                 let mark = (mediaPlayer.currentVideoSubTitleIndex == idx) ? " ✓" : ""
                 sheet.addAction(UIAlertAction(title: "ترجمة: \(name)\(mark)", style: .default) { _ in
                     self.mediaPlayer.currentVideoSubTitleIndex = idx
+                    self.resetHudAutoHide()
                 })
             }
         }
@@ -589,11 +774,25 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
                 let mark = (mediaPlayer.currentAudioTrackIndex == idx) ? " ✓" : ""
                 sheet.addAction(UIAlertAction(title: "صوت: \(name)\(mark)", style: .default) { _ in
                     self.mediaPlayer.currentAudioTrackIndex = idx
+                    self.resetHudAutoHide()
                 })
             }
         }
 
-        sheet.addAction(UIAlertAction(title: "إلغاء", style: .cancel))
+        if !altURL.isEmpty && altURL != primaryURL {
+            let nextTitle = usedAltURL ? "التبديل للمصدر الرئيسي" : "التبديل للمصدر البديل (جودة/سيرفر آخر)"
+            sheet.addAction(UIAlertAction(title: nextTitle, style: .default) { _ in
+                self.usedAltURL.toggle()
+                let target = self.usedAltURL ? self.altURL : self.primaryURL
+                self.startPlayback(urlString: target)
+                self.resetHudAutoHide()
+            })
+        }
+
+        sheet.addAction(UIAlertAction(title: "إلغاء", style: .cancel) { _ in
+            self.resetHudAutoHide()
+        })
+
         if let pop = sheet.popoverPresentationController {
             pop.sourceView = tracksBtn
             pop.sourceRect = tracksBtn.bounds
@@ -602,7 +801,7 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
     }
 
     @objc private func closeTapped() {
-        savePlaybackProgress()
+        cleanupPlayer()
         dismiss(animated: true)
     }
 }
