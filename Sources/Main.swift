@@ -135,7 +135,22 @@ class MainWebViewController: UIViewController, WKScriptMessageHandler, WKNavigat
     }
 }
 
-// ================= 3. مشغّل MobileVLCKit المحسّن (بدون تجميد أو حجب لمس) =================
+// أوضاع ملاءمة الشاشة — بدون أي مطّ أو تشويه للأبعاد نهائياً
+private enum AspectDisplayMode: Int, CaseIterable {
+    case smartFitCrop = 0   // ملاءمة ذكية (قصّ خفيف للحواف بدون مطّ)
+    case cinemaZoom = 1     // تكبير سينمائي 1.32x لإزالة الأشرطة السوداء المدمجة في الفيلم
+    case original = 2       // أصلي كامل بدون أي قصّ
+
+    var buttonTitle: String {
+        switch self {
+        case .smartFitCrop: return "ملاءمة ✓"
+        case .cinemaZoom:   return "تكبير سينمائي"
+        case .original:     return "أصلي"
+        }
+    }
+}
+
+// ================= 3. مشغّل MobileVLCKit المطوّر (ملاءمة بدون مطّ + سلاسة فائقة) =================
 class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
     private let itemTitle: String
     private let primaryURL: String
@@ -145,6 +160,7 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
     var onProgressSync: ((String, Int) -> Void)?
 
     private let mediaPlayer = VLCMediaPlayer()
+    private let videoContainer = UIView()
     private let videoView = UIView()
     private let backdropTapButton = UIButton(type: .custom)
     private let hudView = UIView()
@@ -171,18 +187,20 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
     private var hudTimer: Timer?
     private var stallWatchTimer: Timer?
     private var isSeeking = false
-    private var isAspectFill = true
+    private var aspectMode: AspectDisplayMode = .smartFitCrop
+    private var customZoomScale: CGFloat = 1.0
+    private var pinchBaseScale: CGFloat = 1.0
+    private var fluidMotionEnabled = true
     private var hasRestoredPosition = false
     private var hasStartedPlaying = false
     private var hasCleanedUp = false
 
-    // حالات مخزّنة محلياً لمنع استدعاء libvlc من المؤقتات على الخيط الرئيسي
     private var cachedIsPlaying = false
     private var cachedTimeMs: Int32 = 0
     private var cachedTotalMs: Int32 = 0
     private var lastTimeAdvanceDate = Date()
     private var lastLayoutSize: CGSize = .zero
-    private var lastAppliedRatio: String?
+    private var lastAppliedCrop: String?
 
     private var reconnectAttempts = 0
     private var usedAltURL = false
@@ -218,7 +236,11 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        videoView.frame = view.bounds
+        videoContainer.frame = view.bounds
+        let currentTransform = videoView.transform
+        videoView.transform = .identity
+        videoView.frame = videoContainer.bounds
+        videoView.transform = currentTransform
         videoView.isUserInteractionEnabled = false
         backdropTapButton.frame = view.bounds
         hudView.frame = view.bounds
@@ -226,9 +248,7 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
 
         if view.bounds.size != lastLayoutSize {
             lastLayoutSize = view.bounds.size
-            if isAspectFill {
-                applyAspectMode()
-            }
+            applyAspectMode()
         }
     }
 
@@ -259,23 +279,26 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         }
     }
 
-    // MARK: - إعداد الواجهة مع زرّي لمس مباشرين بدل GestureRecognizer
+    // MARK: - إعداد الواجهة مع حاوية مقصوصة وزرّي لمس مباشرين
     private func setupLayout() {
-        // 1) طبقة الفيديو — معطّلة عن استقبال اللمس نهائياً
-        videoView.frame = view.bounds
-        videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        videoContainer.frame = view.bounds
+        videoContainer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        videoContainer.backgroundColor = .black
+        videoContainer.clipsToBounds = true
+        videoContainer.isUserInteractionEnabled = false
+        view.addSubview(videoContainer)
+
+        videoView.frame = videoContainer.bounds
         videoView.backgroundColor = .black
         videoView.isUserInteractionEnabled = false
-        view.addSubview(videoView)
+        videoContainer.addSubview(videoView)
 
-        // 2) زر شفاف بملء الشاشة فوق الفيديو مباشرة لإظهار الشريط فوراً بلمسة واحدة
         backdropTapButton.frame = view.bounds
         backdropTapButton.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         backdropTapButton.backgroundColor = UIColor.black.withAlphaComponent(0.001)
         backdropTapButton.addTarget(self, action: #selector(toggleHud), for: .touchUpInside)
         view.addSubview(backdropTapButton)
 
-        // 3) مؤشر التحميل — لا يحجب اللمس ويختفي عند التوقف
         spinner.color = UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
         spinner.hidesWhenStopped = true
         spinner.isUserInteractionEnabled = false
@@ -283,20 +306,17 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         spinner.startAnimating()
         view.addSubview(spinner)
 
-        // 4) طبقة أزرار التحكم HUD
         hudView.frame = view.bounds
         hudView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         hudView.backgroundColor = UIColor.black.withAlphaComponent(0.32)
         view.addSubview(hudView)
 
-        // زر خلفي داخل HUD لإخفائه عند لمس أي مساحة فارغة (خلف الأزرار)
         hudDismissButton.frame = hudView.bounds
         hudDismissButton.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         hudDismissButton.backgroundColor = UIColor.black.withAlphaComponent(0.001)
         hudDismissButton.addTarget(self, action: #selector(toggleHud), for: .touchUpInside)
         hudView.addSubview(hudDismissButton)
 
-        // الشريط العلوي
         topBar.translatesAutoresizingMaskIntoConstraints = false
         hudView.addSubview(topBar)
 
@@ -330,8 +350,8 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
             airPlayView.heightAnchor.constraint(equalToConstant: 32)
         ])
 
-        stylePillButton(aspectBtn, title: "ملء ✓")
-        aspectBtn.addTarget(self, action: #selector(toggleAspectFill), for: .touchUpInside)
+        stylePillButton(aspectBtn, title: aspectMode.buttonTitle)
+        aspectBtn.addTarget(self, action: #selector(cycleAspectMode), for: .touchUpInside)
 
         stylePillButton(tracksBtn, title: "الترجمة/الصوت")
         tracksBtn.addTarget(self, action: #selector(openTracksPicker), for: .touchUpInside)
@@ -354,7 +374,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         topStack.translatesAutoresizingMaskIntoConstraints = false
         topBar.addSubview(topStack)
 
-        // أزرار المنتصف
         let cfgLarge = UIImage.SymbolConfiguration(pointSize: 38, weight: .bold)
         let cfgMed = UIImage.SymbolConfiguration(pointSize: 26, weight: .semibold)
 
@@ -379,7 +398,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         centerStack.translatesAutoresizingMaskIntoConstraints = false
         hudView.addSubview(centerStack)
 
-        // الشريط السفلي (التقدم والوقت)
         bottomBar.translatesAutoresizingMaskIntoConstraints = false
         bottomBar.isHidden = isLive
         hudView.addSubview(bottomBar)
@@ -449,6 +467,7 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         btn.setContentCompressionResistancePriority(.required, for: .horizontal)
     }
 
+    // MARK: - تكبير وتصغير ناعم بالأصابع (يحافظ على الأبعاد 1:1 بدون مطّ نهائياً)
     private func setupPinchGesture() {
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         pinch.cancelsTouchesInView = false
@@ -456,13 +475,37 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
     }
 
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
-        if gesture.state == .ended {
-            isAspectFill = gesture.scale > 1.0
-            applyAspectMode()
+        switch gesture.state {
+        case .began:
+            pinchBaseScale = max(1.0, customZoomScale)
+        case .changed:
+            let nextScale = min(1.55, max(1.0, pinchBaseScale * gesture.scale))
+            customZoomScale = nextScale
+            mediaPlayer.videoAspectRatio = nil
+            if lastAppliedCrop != nil {
+                lastAppliedCrop = nil
+                mediaPlayer.videoCropGeometry = nil
+            }
+            videoView.transform = CGAffineTransform(scaleX: nextScale, y: nextScale)
+        case .ended, .cancelled:
+            if customZoomScale < 1.06 {
+                aspectMode = .original
+                customZoomScale = 1.0
+                applyAspectMode()
+            } else if customZoomScale < 1.24 {
+                aspectMode = .smartFitCrop
+                customZoomScale = 1.0
+                applyAspectMode()
+            } else {
+                aspectMode = .cinemaZoom
+                aspectBtn.setTitle(String(format: "تكبير %.1fx", customZoomScale), for: .normal)
+            }
+        default:
+            break
         }
     }
 
-    // MARK: - تشغيل VLC بدون استعلامات متزامنة تجمّد الواجهة
+    // MARK: - تشغيل VLC مع فك التشفير العتادي + سلاسة البث الرياضي (Deinterlace 2x)
     private func setupPlayer() {
         mediaPlayer.drawable = videoView
         mediaPlayer.delegate = self
@@ -472,7 +515,6 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         stallWatchTimer?.invalidate()
         stallWatchTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in
             guard let self = self, !self.hasCleanedUp else { return }
-            // لا نستدعي mediaPlayer هنا أبداً حتى لا يحدث قفل للخيط الرئيسي
             if self.videoView.isUserInteractionEnabled {
                 self.videoView.isUserInteractionEnabled = false
             }
@@ -513,14 +555,25 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         cachedTimeMs = 0
         cachedTotalMs = 0
         lastTimeAdvanceDate = Date()
-        lastAppliedRatio = nil
+        lastAppliedCrop = nil
         showSpinner()
 
         let media = VLCMedia(url: url)
-        media.addOptions([
+        var options: [String: Any] = [
             "network-caching": isLive ? 1500 : 2500,
-            "live-caching": 1500
-        ])
+            "live-caching": 1500,
+            "clock-jitter": 0,
+            "avcodec-fast": true,
+            "videotoolbox": true
+        ]
+        if fluidMotionEnabled {
+            options["deinterlace"] = -1
+            options["deinterlace-mode"] = "yadif2x"
+        } else {
+            options["deinterlace"] = 0
+        }
+        media.addOptions(options)
+
         mediaPlayer.media = media
         mediaPlayer.play()
         videoView.isUserInteractionEnabled = false
@@ -546,26 +599,47 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         }
     }
 
+    // ملاءمة الشاشة الصحيحة: videoAspectRatio = nil دائماً حتى لا يتم مطّ الأشخاص نهائياً!
     private func applyAspectMode() {
-        if isAspectFill {
+        mediaPlayer.videoAspectRatio = nil
+
+        switch aspectMode {
+        case .smartFitCrop:
+            customZoomScale = 1.0
             let w = Int(max(1, view.bounds.width))
             let h = Int(max(1, view.bounds.height))
-            let ratio = "\(w):\(h)"
-            if lastAppliedRatio != ratio {
-                lastAppliedRatio = ratio
-                ratio.withCString { mediaPlayer.videoAspectRatio = UnsafeMutablePointer(mutating: $0) }
+            let cropStr = "\(w):\(h)"
+            if lastAppliedCrop != cropStr {
+                lastAppliedCrop = cropStr
+                cropStr.withCString { mediaPlayer.videoCropGeometry = UnsafeMutablePointer(mutating: $0) }
             }
-            if aspectBtn.title(for: .normal) != "ملء ✓" {
-                aspectBtn.setTitle("ملء ✓", for: .normal)
+            UIView.animate(withDuration: 0.22) {
+                self.videoView.transform = .identity
             }
-        } else {
-            if lastAppliedRatio != nil {
-                lastAppliedRatio = nil
-                mediaPlayer.videoAspectRatio = nil
+            aspectBtn.setTitle(aspectMode.buttonTitle, for: .normal)
+
+        case .cinemaZoom:
+            if lastAppliedCrop != nil {
+                lastAppliedCrop = nil
+                mediaPlayer.videoCropGeometry = nil
             }
-            if aspectBtn.title(for: .normal) != "أصلي" {
-                aspectBtn.setTitle("أصلي", for: .normal)
+            let zoom: CGFloat = view.bounds.width > view.bounds.height ? 1.32 : 1.28
+            customZoomScale = zoom
+            UIView.animate(withDuration: 0.24) {
+                self.videoView.transform = CGAffineTransform(scaleX: zoom, y: zoom)
             }
+            aspectBtn.setTitle(aspectMode.buttonTitle, for: .normal)
+
+        case .original:
+            customZoomScale = 1.0
+            if lastAppliedCrop != nil {
+                lastAppliedCrop = nil
+                mediaPlayer.videoCropGeometry = nil
+            }
+            UIView.animate(withDuration: 0.22) {
+                self.videoView.transform = .identity
+            }
+            aspectBtn.setTitle(aspectMode.buttonTitle, for: .normal)
         }
     }
 
@@ -783,8 +857,9 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         resetHudAutoHide()
     }
 
-    @objc private func toggleAspectFill() {
-        isAspectFill.toggle()
+    @objc private func cycleAspectMode() {
+        let nextRaw = (aspectMode.rawValue + 1) % AspectDisplayMode.allCases.count
+        aspectMode = AspectDisplayMode(rawValue: nextRaw) ?? .smartFitCrop
         applyAspectMode()
         resetHudAutoHide()
     }
@@ -799,7 +874,7 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
 
     @objc private func openTracksPicker() {
         hudTimer?.invalidate()
-        let sheet = UIAlertController(title: "الترجمة والصوت والمصدر", message: nil, preferredStyle: .actionSheet)
+        let sheet = UIAlertController(title: "الترجمة والصوت والصورة", message: nil, preferredStyle: .actionSheet)
 
         if let subNames = mediaPlayer.videoSubTitlesNames as? [String],
            let subIndexes = mediaPlayer.videoSubTitlesIndexes as? [NSNumber] {
@@ -824,6 +899,14 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
                 })
             }
         }
+
+        let fluidMark = fluidMotionEnabled ? "مفعّلة ✓" : "معطّلة"
+        sheet.addAction(UIAlertAction(title: "سلاسة الحركة 2x للبث الرياضي (\(fluidMark))", style: .default) { _ in
+            self.fluidMotionEnabled.toggle()
+            let cur = self.usedAltURL && !self.altURL.isEmpty ? self.altURL : self.primaryURL
+            self.switchToSource(urlString: cur)
+            self.resetHudAutoHide()
+        })
 
         if !altURL.isEmpty && altURL != primaryURL {
             let nextTitle = usedAltURL ? "التبديل للمصدر الرئيسي" : "التبديل للمصدر البديل (جودة/سيرفر آخر)"
