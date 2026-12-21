@@ -24,6 +24,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            return .all
+        }
         if let presented = window?.rootViewController?.presentedViewController, presented is VLCPlayerViewController {
             return .allButUpsideDown
         }
@@ -43,6 +46,13 @@ class MainWebViewController: UIViewController, WKScriptMessageHandler, WKNavigat
         view.backgroundColor = UIColor(red: 3/255, green: 6/255, blue: 5/255, alpha: 1)
         setupWebView()
         loadApp()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if webView != nil {
+            webView.frame = view.bounds
+        }
     }
 
     private func setupWebView() {
@@ -94,6 +104,9 @@ class MainWebViewController: UIViewController, WKScriptMessageHandler, WKNavigat
         config.userContentController = contentController
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
+        if #available(iOS 13.0, *) {
+            config.defaultWebpagePreferences.preferredContentMode = .mobile
+        }
 
         webView = WKWebView(frame: view.bounds, configuration: config)
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -187,7 +200,7 @@ class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
     private var hudTimer: Timer?
     private var stallWatchTimer: Timer?
     private var isSeeking = false
-    private var aspectMode: AspectDisplayMode = .smartFitCrop
+    private var aspectMode: AspectDisplayMode = (UIDevice.current.userInterfaceIdiom == .pad) ? .original : .smartFitCrop
     private var customZoomScale: CGFloat = 1.0
     private var pinchBaseScale: CGFloat = 1.0
     private var fluidMotionEnabled = true
